@@ -20,18 +20,28 @@ const io = new Server(server, {
   },
 });
 
-const rooms = {};
+// No prototype, so a client-sent name like "__proto__" can never match a room or player.
+const rooms = Object.create(null);
 
 // Helper for structured logging
 const log = (level, message, data = '') => {
   console.log(`[${new Date().toISOString()}] [${level.toUpperCase()}] ${message}`, data);
 };
 
+// An uncaught error in a timer kills the process and every game on it.
+const safely = (label, fn) => () => {
+  try {
+    fn();
+  } catch (error) {
+    log('error', `${label} failed:`, error);
+  }
+};
+
 // Initialize the automated house room
 function initializeHouseRoom() {
     const roomName = 'house';
     rooms[roomName] = {
-        players: {},
+        players: Object.create(null),
         board: Array(90).fill(false),
         numbersCalled: [],
         host: 'system',
@@ -50,32 +60,44 @@ function initializeHouseRoom() {
 
 initializeHouseRoom();
 
+const HOUSE_SLOT_MS = 30 * 60 * 1000; // A game starts every half hour
+const HOUSE_CLAIM_GRACE_MS = 60 * 1000; // Time to claim after the last number
+
+// End the house game and reopen the room, so people can join the next one.
+function endHouseGame() {
+    log('info', '[Room: house] Game ended and reset automatically.');
+    clearTimeout(rooms['house'].autoCallTimer);
+    io.to('house').emit('gameOver');
+    // Players still on the results screen must not receive the next game's state.
+    io.in('house').socketsLeave('house');
+    initializeHouseRoom();
+}
+
 // Automated game management for the house room
-setInterval(() => {
-    const roomName = 'house';
-    const room = rooms[roomName];
-    if (!room) return;
+const currentHouseSlot = () => Math.floor(Date.now() / HOUSE_SLOT_MS);
+let lastHouseSlot = currentHouseSlot();
+setInterval(safely('House schedule', () => {
+    const slot = currentHouseSlot();
+    if (slot === lastHouseSlot) return;
+    lastHouseSlot = slot;
 
-    const now = new Date();
-    const minutes = now.getMinutes();
-    const seconds = now.getSeconds();
+    if (rooms['house'].gameStarted) endHouseGame();
 
-    // Start a new game every 30 minutes
-    if (minutes % 30 === 0 && seconds === 0) {
-        if (room.gameStarted) {
-            log('info', `[Room: ${roomName}] Game ended and reset automatically.`);
-            io.to(roomName).emit('gameOver');
-            clearTimeout(room.autoCallTimer);
-            initializeHouseRoom(); // Reset the room
-        }
-
-        log('info', `[Room: ${roomName}] New game started automatically.`);
-        room.gameStarted = true;
-        io.to(roomName).emit('gameStarted');
-        startAutoCalling(roomName);
-        io.to(roomName).emit('updateGameState', getGameStateForClient(room));
+    const room = rooms['house'];
+    // With nobody still here, leave the room open instead of locking it for a game.
+    const players = Object.values(room.players);
+    if (players.every(player => player.disconnected)) {
+        if (players.length > 0) initializeHouseRoom();
+        return;
     }
-}, 1000);
+
+    log('info', '[Room: house] New game started automatically.');
+    room.gameStarted = true;
+    io.to('house').emit('gameStarted');
+    startAutoCalling('house');
+    io.to('house').emit('updateGameState', getGameStateForClient(room));
+    io.emit('updateHouseRoomState', getGameStateForClient(room));
+}), 1000);
 
 const PRIZE_SCORES = {
   'Early Five': 100,
@@ -85,6 +107,86 @@ const PRIZE_SCORES = {
   'All Corners': 300,
   'Full House': 500,
 };
+
+const MIN_CALLING_INTERVAL = 1000;
+const MAX_CALLING_INTERVAL = 60 * 1000; // setTimeout treats very large delays as 1ms
+
+const MAX_NAME_LENGTH = 40;
+
+function isValidInterval(interval) {
+  return Number.isFinite(interval)
+    && interval >= MIN_CALLING_INTERVAL
+    && interval <= MAX_CALLING_INTERVAL;
+}
+
+function isValidConfig(config) {
+  return Boolean(config)
+    && Array.isArray(config.claims)
+    && config.claims.every(claim => Object.keys(PRIZE_SCORES).includes(claim))
+    && isValidInterval(config.callingInterval);
+}
+
+// Same shape generateTicket() produces: 3 rows of 9, 5 numbers per row, no repeats.
+function isValidTicket(ticket) {
+  return Array.isArray(ticket)
+    && ticket.length === 3
+    && ticket.every(row => Array.isArray(row)
+      && row.length === 9
+      && row.every(num => num === null || (Number.isInteger(num) && num >= 1 && num <= 90))
+      && row.filter(num => num !== null).length === 5)
+    && new Set(ticket.flat().filter(num => num !== null)).size === 15;
+}
+
+// Keep only the known fields: whatever is stored here is broadcast to the whole room.
+function cleanPlayerConfig(playerConfig) {
+  return {
+    autoStrike: Boolean(playerConfig?.autoStrike),
+    autoClaim: Boolean(playerConfig?.autoClaim),
+  };
+}
+
+function cleanName(playerName) {
+  return typeof playerName === 'string' ? playerName.slice(0, MAX_NAME_LENGTH) : '';
+}
+
+function getRoom(roomName) {
+  return typeof roomName === 'string' ? rooms[roomName] : undefined;
+}
+
+// The website's Leave button sends nothing, so a socket entering a room first
+// leaves any room it was still in. Otherwise it keeps receiving the old game.
+function leaveCurrentRooms(socket, nextRoomName) {
+  for (const roomName of [...socket.rooms]) {
+    const room = rooms[roomName];
+    if (!room) continue;
+    socket.leave(roomName);
+    for (const player of Object.values(room.players)) {
+      if (player.socketId !== socket.id) continue;
+      if (roomName === nextRoomName) {
+        delete room.players[player.id];
+      } else {
+        player.socketId = null;
+        player.disconnected = true;
+      }
+    }
+    io.to(roomName).emit('updateGameState', getGameStateForClient(room));
+  }
+}
+
+// Any client can send any payload, and an uncaught error in a handler kills the
+// process and every game on it. Handlers get their arguments as an array plus a
+// callback that is always safe to call, and errors are logged and refused.
+function onSafe(socket, event, handler) {
+  socket.on(event, (...args) => {
+    const callback = typeof args[args.length - 1] === 'function' ? args.pop() : () => {};
+    try {
+      handler(args, callback);
+    } catch (error) {
+      log('error', `[Socket: ${socket.id}] '${event}' failed:`, error);
+      callback({ error: 'Invalid request.' });
+    }
+  });
+}
 
 function generateRoomCode() {
   let code;
@@ -109,22 +211,31 @@ function getGameStateForClient(room) {
 io.on('connection', (socket) => {
   log('info', `User connected: ${socket.id}`);
 
-  socket.on('getHouseRoomState', () => {
+  onSafe(socket, 'getHouseRoomState', () => {
     log('info', `[Socket: ${socket.id}] Requested house room state.`);
     socket.emit('updateHouseRoomState', getGameStateForClient(rooms['house']));
   });
 
-  socket.on('createRoom', ({ config, ticket, playerConfig }, callback) => {
+  onSafe(socket, 'createRoom', ([{ config, ticket, playerConfig }], callback) => {
+    if (!isValidConfig(config) || !isValidTicket(ticket)) {
+      log('warn', `[Socket: ${socket.id}] Create room failed: invalid settings or ticket.`);
+      return callback({ error: 'Invalid game settings or ticket.' });
+    }
     const roomName = generateRoomCode();
+    leaveCurrentRooms(socket, roomName);
     const newPlayerId = `${Date.now()}-${Math.random()}`;
     rooms[roomName] = {
-      players: {},
+      players: Object.create(null),
       board: Array(90).fill(false),
       numbersCalled: [],
       host: newPlayerId,
       prizes: {},
       gameStarted: false,
-      config: config,
+      config: {
+        claims: config.claims,
+        callingInterval: config.callingInterval,
+        autoCalling: Boolean(config.autoCalling),
+      },
       autoCallTimer: null,
     };
     rooms[roomName].players[newPlayerId] = {
@@ -133,16 +244,16 @@ io.on('connection', (socket) => {
       id: newPlayerId,
       socketId: socket.id,
       score: 0,
-      config: playerConfig,
+      config: cleanPlayerConfig(playerConfig),
     };
     socket.join(roomName);
     callback({ success: true, roomName, playerId: newPlayerId });
     io.to(roomName).emit('updateGameState', getGameStateForClient(rooms[roomName]));
-    log('info', `[Room: ${roomName}] Room created by host ${newPlayerId}.`, { config });
+    log('info', `[Room: ${roomName}] Room created by host ${newPlayerId}.`, { config: rooms[roomName].config });
   });
 
-  socket.on('joinRoom', (roomName, playerName, ticket, playerConfig, callback) => {
-    const room = rooms[roomName];
+  onSafe(socket, 'joinRoom', ([roomName, playerName, ticket, playerConfig], callback) => {
+    const room = getRoom(roomName);
     if (!room) {
       log('warn', `[Socket: ${socket.id}] Join failed: Room ${roomName} does not exist.`);
       return callback({ error: 'Room does not exist' });
@@ -151,14 +262,21 @@ io.on('connection', (socket) => {
       log('warn', `[Socket: ${socket.id}] Join failed: Game in room ${roomName} has already started.`);
       return callback({ error: 'Game has already started' });
     }
+    if (typeof playerName !== 'string' || !isValidTicket(ticket)) {
+      log('warn', `[Socket: ${socket.id}] Join failed: invalid name or ticket for room ${roomName}.`);
+      return callback({ error: 'Invalid name or ticket.' });
+    }
+    const wasHost = room.players[room.host]?.socketId === socket.id;
+    leaveCurrentRooms(socket, roomName);
     const newPlayerId = `${Date.now()}-${Math.random()}`;
+    if (wasHost) room.host = newPlayerId;
     room.players[newPlayerId] = {
       ticket: ticket,
-      name: playerName,
+      name: cleanName(playerName),
       id: newPlayerId,
       socketId: socket.id,
       score: 0,
-      config: playerConfig,
+      config: cleanPlayerConfig(playerConfig),
     };
     socket.join(roomName);
     callback({ success: true, roomName, playerId: newPlayerId, gameState: getGameStateForClient(room) });
@@ -166,12 +284,12 @@ io.on('connection', (socket) => {
     if (roomName === 'house') {
       io.emit('updateHouseRoomState', getGameStateForClient(room));
     }
-    log('info', `[Room: ${roomName}] Player ${playerName} (${newPlayerId}) joined.`);
+    log('info', `[Room: ${roomName}] Player ${room.players[newPlayerId].name} (${newPlayerId}) joined.`);
   });
 
-  socket.on('updateCallingInterval', ({ roomName, interval }) => {
-    const room = rooms[roomName];
-    if (!room) return;
+  onSafe(socket, 'updateCallingInterval', ([{ roomName, interval }]) => {
+    const room = getRoom(roomName);
+    if (!room || !isValidInterval(interval)) return;
     const player = Object.values(room.players).find(p => p.socketId === socket.id);
     if (player && room.host === player.id) {
       room.config.callingInterval = interval;
@@ -184,12 +302,12 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('toggleAutoCalling', ({ roomName, autoCalling }) => {
-    const room = rooms[roomName];
+  onSafe(socket, 'toggleAutoCalling', ([{ roomName, autoCalling }]) => {
+    const room = getRoom(roomName);
     if (!room) return;
     const player = Object.values(room.players).find(p => p.socketId === socket.id);
     if (player && room.host === player.id) {
-      room.config.autoCalling = autoCalling;
+      room.config.autoCalling = Boolean(autoCalling);
       if (autoCalling && room.gameStarted) {
         startAutoCalling(roomName);
       } else {
@@ -200,8 +318,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('manualCall', (roomName) => {
-    const room = rooms[roomName];
+  onSafe(socket, 'manualCall', ([roomName]) => {
+    const room = getRoom(roomName);
     if (!room) return;
     const player = Object.values(room.players).find(p => p.socketId === socket.id);
     if (player && room.host === player.id && !room.config.autoCalling) {
@@ -209,8 +327,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('startGame', (roomName) => {
-    const room = rooms[roomName];
+  onSafe(socket, 'startGame', ([roomName]) => {
+    const room = getRoom(roomName);
     if (!room) {
       log('warn', `[Socket: ${socket.id}] Start game failed: Room ${roomName} not found.`);
       return;
@@ -229,8 +347,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('claimPrize', (roomName, prize, struckNumbers, callback) => {
-    const room = rooms[roomName];
+  onSafe(socket, 'claimPrize', ([roomName, prize, struckNumbers], callback) => {
+    const room = getRoom(roomName);
     if (!room) {
       log('warn', `[Socket: ${socket.id}] Claim failed: Room ${roomName} not found.`);
       return callback({ error: 'Room not found.' });
@@ -252,7 +370,14 @@ io.on('connection', (socket) => {
     }
 
     const ticket = player.ticket;
-    const numbersToValidate = player.config.autoStrike ? room.numbersCalled : struckNumbers;
+    if (!ticket) {
+      log('warn', `[Room: ${roomName}] Player ${player.name} claim failed: no ticket.`);
+      return callback({ error: 'You joined after this game started. Please join the next one.' });
+    }
+    // Only called numbers count, whatever the client says it has struck.
+    const numbersToValidate = player.config.autoStrike
+      ? room.numbersCalled
+      : Array.isArray(struckNumbers) && room.numbersCalled.filter(num => struckNumbers.includes(num));
 
     if (!numbersToValidate) {
       log('error', `[Room: ${roomName}] Player ${player.name} claim failed: Invalid submission for '${prize}'.`);
@@ -323,7 +448,9 @@ io.on('connection', (socket) => {
       log('info', `[Room: ${roomName}] Player ${player.name} successfully claimed '${prize}'.`);
 
       const allPrizesClaimed = room.config.claims.every(p => room.prizes[p] !== undefined);
-      if (allPrizesClaimed && roomName !== 'house') {
+      if (allPrizesClaimed && roomName === 'house') {
+        endHouseGame();
+      } else if (allPrizesClaimed) {
         log('info', `[Room: ${roomName}] All prizes claimed. Game over.`);
         io.to(roomName).emit('gameOver');
         if (room.autoCallTimer) {
@@ -340,7 +467,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('requestTickets', (callback) => {
+  onSafe(socket, 'requestTickets', (args, callback) => {
     try {
       const tickets = Array.from({ length: 5 }, () => generateTicket());
       log('info', `[Socket: ${socket.id}] Generated 5 tickets.`);
@@ -351,18 +478,25 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('reconnectPlayer', (data, callback) => {
-    const { roomName, playerId, playerName } = data;
-    const room = rooms[roomName];
-    if (!room || (roomName !== 'house' && !room.players[playerId])) {
+  onSafe(socket, 'reconnectPlayer', ([data], callback) => {
+    const { roomName } = data;
+    let { playerId } = data;
+    const playerName = cleanName(data.playerName);
+    const room = getRoom(roomName);
+    if (!room || typeof playerId !== 'string' || (roomName !== 'house' && !room.players[playerId])) {
       log('warn', `[Socket: ${socket.id}] Reconnect failed for player ${playerId} in room ${roomName}.`);
       return callback({ error: 'Could not reconnect.' });
     }
 
     if (roomName === 'house' && !room.players[playerId]) {
-        const newPlayerId = playerId;
-        room.players[newPlayerId] = {
-            ticket: null,
+        // The house room was reset while they were away. Seat them in the next game,
+        // or let them watch without a ticket if this one is already running.
+        // The website can send this twice, so reuse the seat this socket already has.
+        const seated = Object.values(room.players).find(p => p.socketId === socket.id);
+        const newPlayerId = seated ? seated.id : `${Date.now()}-${Math.random()}`;
+        playerId = newPlayerId;
+        room.players[newPlayerId] = seated || {
+            ticket: room.gameStarted ? null : generateTicket(),
             name: playerName || 'Player',
             id: newPlayerId,
             socketId: socket.id,
@@ -383,7 +517,7 @@ io.on('connection', (socket) => {
     log('info', `[Room: ${roomName}] Player ${player.name} reconnected with socket ${socket.id}.`);
   });
 
-  socket.on('disconnect', () => {
+  onSafe(socket, 'disconnect', () => {
     log('info', `User disconnected: ${socket.id}`);
     for (const roomName in rooms) {
       const room = rooms[roomName];
@@ -408,12 +542,15 @@ function startAutoCalling(roomName) {
   if (room.autoCallTimer) {
     clearTimeout(room.autoCallTimer);
   }
-  room.autoCallTimer = setTimeout(() => {
-    if (rooms[roomName] && rooms[roomName].config.autoCalling) {
-      drawNumber(roomName);
+  room.autoCallTimer = setTimeout(safely(`[Room: ${roomName}] Auto-calling`, () => {
+    if (rooms[roomName] !== room || !room.config.autoCalling) return;
+    drawNumber(roomName);
+    if (room.numbersCalled.length < 90) {
       startAutoCalling(roomName);
+    } else if (roomName === 'house') {
+      room.autoCallTimer = setTimeout(safely('House game end', endHouseGame), HOUSE_CLAIM_GRACE_MS);
     }
-  }, room.config.callingInterval);
+  }), room.config.callingInterval);
 }
 
 function drawNumber(roomName) {
